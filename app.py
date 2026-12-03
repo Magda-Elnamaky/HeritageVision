@@ -1,4 +1,3 @@
-"""HeritageVision: بوابة التراث العالمي. شغّل بـ  python -m streamlit run app.py"""
 import base64
 import concurrent.futures as cf
 import html as _html
@@ -19,6 +18,12 @@ from sklearn.cluster import KMeans
 st.set_page_config(page_title="HeritageVision", page_icon=":material/texture:", layout="wide", initial_sidebar_state="expanded")
 
 from src import config as C  # noqa: E402
+try:
+    from src import heritage_db as CDB  # noqa: E402
+    from src import mailer as MAIL  # noqa: E402
+except ImportError as _e:
+    st.error(f"Missing file in the src folder: {_e}. Copy heritage_db.py and mailer.py into the src folder (next to config.py), then run the app again.")
+    st.stop()
 
 S = st.session_state
 MAX_RANK = 36  # max candidate images to download and embed per search
@@ -1245,25 +1250,6 @@ def translate_query(q):
     return q
 
 
-def add_history(q, srcs):
-    try:
-        h = S.get("history")
-        if h is None:
-            try:
-                with open(HIST, encoding="utf-8") as f:
-                    h = json.load(f) if HIST.exists() else []
-            except Exception:
-                h = []
-            S.history = h
-        h.insert(0, dict(q=q, src=srcs, ts=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")))
-        del h[60:]
-        C.INDEX_DIR.mkdir(parents=True, exist_ok=True)
-        with open(HIST, "w", encoding="utf-8") as f:
-            json.dump(h, f, ensure_ascii=False)
-    except Exception:
-        pass
-
-
 def wiki_summary(title, lang="en"):
     from urllib.parse import quote
     return _get(f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(title.replace(' ', '_'), safe='')}").json()
@@ -1658,53 +1644,613 @@ def page_map():
     st.info(T("Click a landmark icon or a country on the map.", "اضغط على أيقونة معلم أو دولة على الخريطة."))
 
 
-def page_community():
-    S.pic = "comm"
-    hero(T("Community", "المجتمع"), T("Share a handmade piece or a heritage-inspired work with its story.", "شارك عملاً يدوياً أو مستوحى من التراث مع قصته."))
-    COMM.mkdir(parents=True, exist_ok=True)
-    meta = COMM / "submissions.json"
-    recs = json.load(open(meta, encoding="utf-8")) if meta.exists() else []
+# ============ حسابات + قاعدة بيانات واحدة للمشروع (مجتمع / مفضلة / سجل) ============
+@st.cache_resource(show_spinner=False)
+def _comm_db():
+    """SQLite database index/community.db (created automatically; old submissions.json is imported once)."""
+    return CDB.CommunityDB(C.INDEX_DIR / "community.db", COMM)
+
+
+class _OldFile(Exception):
+    """src/heritage_db.py is an older version than app.py."""
+
+
+def _db():
+    """The project database. Heals a stale cached object; explains clearly when the file itself is old."""
+    db = _comm_db()
+    if not hasattr(db, "list_favorites"):
+        try:  # the running server may still hold the previous copy of the module: reload it from disk
+            import importlib
+            importlib.reload(CDB)
+        except Exception:
+            pass
+        _comm_db.clear()
+        db = _comm_db()
+    if not hasattr(db, "list_favorites"):
+        raise _OldFile()
+    return db
+
+
+def _md_safe(s):
+    """Escape Markdown so text written by users can not create links, images or formatting."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-!|<>~])", r"\\\1", str(s))
+
+
+_CONTROL_EXC = ("RerunException", "StopException", "ScriptControlException")
+
+
+def _is_control(e):
+    """Streamlit uses exceptions for st.rerun()/st.stop(): they must never be swallowed."""
+    return any(c.__name__ in _CONTROL_EXC for c in type(e).__mro__)
+
+
+def _comm_fail(e, where=""):
+    """Friendly error card instead of a traceback. The technical details go to index/community_error.log under a reference id."""
+    import secrets as _sec
+    import sqlite3 as _sql
+    import traceback as _tb
+    from datetime import datetime as _dt
+    ref = _sec.token_hex(3)
+    try:
+        detail = "".join(_tb.format_exception(type(e), e, e.__traceback__))
+        with open(C.INDEX_DIR / "community_error.log", "a", encoding="utf-8") as f:
+            f.write(f"{_dt.now():%Y-%m-%d %H:%M:%S} [{ref}] {where}" + chr(10) + detail + chr(10))
+    except Exception:
+        pass
+    if isinstance(e, _OldFile):
+        here = os.path.dirname(os.path.abspath(globals().get("__file__") or "app.py"))
+        msg = (f"The database file is outdated. This app runs from: {here} | it loaded: {getattr(CDB, '__file__', '?')} "
+               f"(version {getattr(CDB, '__version__', 'old')}). Put the NEW heritage_db.py at: "
+               f"{os.path.join(here, 'src', 'heritage_db.py')} then stop the app (Ctrl+C) and run it again.")
+    elif isinstance(e, _sql.OperationalError):
+        msg = T("The community is busy right now. Please try again in a moment.", "المجتمع مشغول حالياً. حاول مرة أخرى بعد قليل.")
+    elif isinstance(e, OSError):
+        msg = T("Could not read or save files on this computer. Check the free disk space and try again.",
+                "تعذّرت قراءة أو حفظ الملفات على هذا الجهاز. تأكد من المساحة الفارغة وحاول مرة أخرى.")
+    else:
+        msg = T("Something went wrong on our side. Please try again.", "حدث خطأ من جانبنا. حاول مرة أخرى.")
+    st.error(f"{msg}  ({T('Reference', 'المرجع')}: `{ref}`)", icon="⚠️")
+    if st.button(T("Try again", "حاول مرة أخرى"), key=f"comm_retry_{where}_{ref}"):
+        st.rerun()
+
+
+def _guard(where, fn, *args):
+    """Runs one part of the page. If it fails, only that part shows a friendly error; the rest of the page keeps working."""
+    try:
+        return fn(*args)
+    except Exception as e:
+        if _is_control(e):
+            raise
+        _comm_fail(e, where)
+        return None
+
+
+def _prefix_text(lang):
+    """'N or M' built from the rule in src/heritage_db.py (CRAFT_PREFIXES)."""
+    return (" أو " if lang == "ar" else " or ").join(p.upper() for p in CDB.CRAFT_PREFIXES)
+
+
+def _auth_msg(code):
+    return {
+        "bad_email": T("Enter a valid email address.", "اكتب بريداً إلكترونياً صحيحاً."),
+        "not_allowed_email": T(f"Craftsperson accounts need an email starting with {_prefix_text('en')}. Choose “exploring” or use another email.",
+                               f"حسابات الحرفيين تحتاج بريداً يبدأ بحرف {_prefix_text('ar')}. اختر «أستكشف التراث» أو استخدم بريداً آخر."),
+        "bad_name": T("Enter your name (at least 2 letters).", "اكتب اسمك (حرفان على الأقل)."),
+        "weak_password": T(f"Password must be at least {CDB.MIN_PASSWORD} characters.", f"كلمة المرور {CDB.MIN_PASSWORD} أحرف على الأقل."),
+        "exists": T("This email is already registered. Please log in.", "هذا البريد مسجّل بالفعل. سجّل الدخول."),
+        "invalid": T("Wrong email or password.", "البريد أو كلمة المرور غير صحيحة."),
+        "locked": T("Too many attempts. Try again in 5 minutes.", "محاولات كثيرة. حاول بعد 5 دقائق."),
+        "blocked": T("This account is not allowed to contribute.", "هذا الحساب غير مسموح له بالمشاركة."),
+        "locked": T("This is a core craftsperson account, so it stays a craftsperson account.", "هذا حساب صانع حرفة أساسي، لذلك يبقى كذلك."),
+        "wait": T("A code was just sent. Wait a minute before asking for another one.", "تم إرسال رمز للتو. انتظر دقيقة قبل طلب رمز جديد."),
+        "wrong": T("Wrong code. Check the email and try again.", "الرمز غير صحيح. راجع الرسالة وحاول مرة أخرى."),
+        "expired": T("The code has expired. Please start again.", "انتهت صلاحية الرمز. ابدأ من جديد."),
+        "too_many": T("Too many wrong codes. Please start again.", "محاولات خاطئة كثيرة. ابدأ من جديد."),
+        "none": T("Nothing to verify. Please start again.", "لا يوجد ما يُؤكَّد. ابدأ من جديد."),
+        "no_smtp": T("Email sending is not set up on this server, so the code could not be sent. Ask the administrator to configure SMTP.",
+                     "إرسال البريد غير مُعدّ على هذا الخادم فلم يمكن إرسال الرمز. اطلب من المسؤول إعداد SMTP."),
+        "mail_fail": T("The email could not be sent. Check the address and try again later.", "تعذّر إرسال الرسالة. تأكد من العنوان وحاول لاحقاً."),
+    }.get(code, T("Something went wrong. Please try again.", "حدث خطأ. حاول مرة أخرى."))
+
+
+def _craft_msg(code):
+    return {
+        "forbidden": T("You can only change your own works.", "يمكنك تعديل أعمالك أنت فقط."),
+        "not_found": T("This work no longer exists.", "هذا العمل لم يعد موجوداً."),
+        "invalid": T("Fill the required fields, add a photo and confirm the permission.", "أكمل الحقول المطلوبة وأضف صورة وأكّد الإذن."),
+        "bad_image": T("The photo could not be read. Use a JPG, PNG or WebP image.", "تعذّرت قراءة الصورة. استخدم JPG أو PNG أو WebP."),
+    }.get(code, T("Something went wrong. Please try again.", "حدث خطأ. حاول مرة أخرى."))
+
+
+_SESSION_KEYS = ("auth_uid", "acct_role", "acct_msg", "favs", "favs_uid", "history", "history_uid",
+                 "comm_edit", "comm_del", "comm_flash", "comm_verify", "comm_forgot", "comm_reset", "comm_dev_code")
+
+
+def _auth_clear():
+    """Forget the signed-in account AND everything personal kept in this browser session."""
+    for k in _SESSION_KEYS:
+        S.pop(k, None)
+
+
+def _auth_login(u):
+    _auth_clear()  # never let one account inherit another one's favorites / history
+    S.auth_uid = u["id"]
+
+
+def _auth_user():
+    """The signed-in account, re-checked in the database on every run (None if signed out, blocked or not verified)."""
+    uid = S.get("auth_uid")
+    if not uid:
+        return None
+    try:
+        u = _db().get_user(uid)
+    except Exception:
+        u = None
+    if not u or not u["allowed"] or not u["verified"]:
+        _auth_clear()
+        return None
+    return u
+
+
+def _comm_options():
+    cats = [T(a, b) for a, b in [("Textile & embroidery", "نسيج وتطريز"), ("Pottery & ceramics", "فخار وخزف"),
+                                 ("Wood & carving", "خشب ونقش"), ("Baskets & fibers", "سلال وألياف"),
+                                 ("Jewelry & beads", "مجوهرات وخرز"), ("Other", "أخرى")]]
+    return [cname(c) for c in COUNTRIES] + [T("Other", "أخرى")], cats
+
+
+def _comm_send_code(email, name, code):
+    """Emails the code. Returns an error code or None. HV_DEV_SHOW_CODE=1 (testing only!) also shows it on screen."""
+    S.pop("comm_dev_code", None)
+    if os.getenv("HV_DEV_SHOW_CODE") == "1":
+        S.comm_dev_code = code
+        MAIL.send_code(email, name, code, L())  # best effort in dev mode
+        return None
+    ok, err = MAIL.send_code(email, name, code, L())
+    return None if ok else err
+
+
+def _comm_deliver(email, name, code):
+    """Sends the code behind a loading spinner. Returns an error code or None."""
+    with st.spinner(T("Sending code...", "جارٍ إرسال الرمز...")):
+        return _comm_send_code(email, name, code)
+
+
+def _comm_start_verify(db, email, name, code):
+    """Send the code and switch the page to the 'enter code' step. Shows an error and cancels if sending fails."""
+    err = _comm_deliver(email, name, code)
+    if err:
+        db.cancel_pending(email)
+        st.error(_auth_msg(err), icon="⚠️")
+        return
+    S.comm_verify = CDB.normalize_email(email)
+    st.rerun()
+
+
+def _comm_verify_box(db):
+    email = S.get("comm_verify")
+    with st.container(border=True):
+        st.markdown(T(f"We sent a 6-digit code to **{_md_safe(email)}**. Enter it below. It is valid for 10 minutes.",
+                      f"أرسلنا رمزاً من 6 أرقام إلى **{_md_safe(email)}**. اكتبه بالأسفل. صالح لمدة 10 دقائق."))
+        if S.get("comm_dev_code"):
+            st.warning(f"DEV MODE (testing only) - code: {S.comm_dev_code}")
+        with st.form("comm_verify_form"):
+            code = st.text_input(T("Verification code", "رمز التأكيد"), max_chars=6)
+            go = st.form_submit_button(T("Verify", "تأكيد"), **stretch(st.form_submit_button))
+        c1, c2 = st.columns(2)
+        resend = c1.button(T("Resend code", "إعادة إرسال الرمز"), key="comm_resend", **stretch(st.button))
+        cancel = c2.button(T("Cancel", "إلغاء"), key="comm_vcancel", **stretch(st.button))
+    if cancel:
+        db.cancel_pending(email)
+        for k in ("comm_verify", "comm_dev_code"):
+            S.pop(k, None)
+        st.rerun()
+    if resend:
+        new, status = db.resend_code(email)
+        if new:
+            err = _comm_deliver(email, "", new)
+            if err:
+                st.error(_auth_msg(err), icon="⚠️")
+            else:
+                st.success(T("A new code was sent.", "تم إرسال رمز جديد."))
+        else:
+            st.error(_auth_msg(status), icon="⚠️")
+    if go:
+        u, status = db.verify_code(email, code)
+        if u:
+            for k in ("comm_verify", "comm_dev_code"):
+                S.pop(k, None)
+            _auth_login(u)
+            st.rerun()
+        if status in ("expired", "too_many", "none", "exists"):
+            for k in ("comm_verify", "comm_dev_code"):
+                S.pop(k, None)
+        st.error(_auth_msg(status), icon="⚠️")
+
+
+def _comm_reset_box(db):
+    """Forgot password: step 1 = ask for the email, step 2 = emailed code + new password."""
+    email = S.get("comm_reset")
+
+    def leave():
+        for k in ("comm_forgot", "comm_reset", "comm_dev_code"):
+            S.pop(k, None)
+        st.rerun()
+
+    with st.container(border=True):
+        if not email:
+            st.markdown(T("Enter your account email. We will send you a 6-digit code to choose a new password.",
+                          "اكتب بريد حسابك. سنرسل لك رمزاً من 6 أرقام لاختيار كلمة مرور جديدة."))
+            with st.form("comm_forgot_form"):
+                em = st.text_input(T("Email", "البريد الإلكتروني"))
+                go = st.form_submit_button(T("Send code", "إرسال الرمز"), **stretch(st.form_submit_button))
+            if st.button(T("Back to log in", "العودة لتسجيل الدخول"), key="comm_forgot_back"):
+                leave()
+            if go:
+                code, status = db.start_reset(em)
+                if status != "ok":
+                    st.error(_auth_msg(status), icon="⚠️")
+                else:
+                    if code:  # only exists for a real account; the screen looks the same either way
+                        err = _comm_deliver(em, "", code)
+                        if err:
+                            db.cancel_pending(em)
+                            st.error(_auth_msg(err), icon="⚠️")
+                            return
+                    S.comm_reset = CDB.normalize_email(em)
+                    st.rerun()
+            return
+        st.markdown(T(f"If **{_md_safe(email)}** has an account, we sent it a 6-digit code. Enter the code and your new password.",
+                      f"إذا كان لـ **{_md_safe(email)}** حساب فقد أرسلنا له رمزاً من 6 أرقام. اكتب الرمز وكلمة المرور الجديدة."))
+        if S.get("comm_dev_code"):
+            st.warning(f"DEV MODE (testing only) - code: {S.comm_dev_code}")
+        with st.form("comm_reset_form"):
+            code = st.text_input(T("Verification code", "رمز التأكيد"), max_chars=6)
+            pw = st.text_input(T("New password", "كلمة المرور الجديدة"), type="password")
+            pw2 = st.text_input(T("Confirm new password", "تأكيد كلمة المرور الجديدة"), type="password")
+            go = st.form_submit_button(T("Change password", "تغيير كلمة المرور"), **stretch(st.form_submit_button))
+        c1, c2 = st.columns(2)
+        resend = c1.button(T("Resend code", "إعادة إرسال الرمز"), key="comm_reset_resend", **stretch(st.button))
+        cancel = c2.button(T("Cancel", "إلغاء"), key="comm_reset_cancel", **stretch(st.button))
+    if cancel:
+        db.cancel_pending(email)
+        leave()
+    if resend:
+        new, _status = db.resend_code(email)
+        if new:
+            err = _comm_deliver(email, "", new)
+            if err:
+                st.error(_auth_msg(err), icon="⚠️")
+                return
+        st.info(T("If the account exists, a new code was sent. You can ask again after a minute.",
+                  "إذا كان الحساب موجوداً فقد أُرسل رمز جديد. يمكنك الطلب مرة أخرى بعد دقيقة."))
+    if go:
+        if pw != pw2:
+            st.error(T("Passwords do not match.", "كلمتا المرور غير متطابقتين."), icon="⚠️")
+            return
+        u, status = db.reset_password(email, code, pw)
+        if u:
+            for k in ("comm_forgot", "comm_reset", "comm_dev_code"):
+                S.pop(k, None)
+            S.comm_flash = ("success", T("Your password was changed. You can log in now.", "تم تغيير كلمة المرور. يمكنك تسجيل الدخول الآن."))
+            st.rerun()
+        if status in ("expired", "too_many", "none"):  # the code is gone: start again from the email step
+            S.pop("comm_reset", None)
+            S.comm_flash = ("error", _auth_msg(status))
+            st.rerun()
+        st.error(_auth_msg(status), icon="⚠️")
+
+
+def _auth_box(db):
+    """Welcome box: log in, sign up (with the role choice), verify the email, forgot password."""
+    if S.get("comm_verify"):
+        _comm_verify_box(db)
+        return
+    if S.get("comm_forgot"):
+        _comm_reset_box(db)
+        return
+    # more room between the "Log in" and "Sign up" tabs (the app theme packs them with a 4px gap)
+    st.markdown("<style>.stApp .st-key-comm_auth [data-baseweb=tab-list] {gap: 2.5rem !important;}"
+                ".stApp .st-key-comm_auth [data-baseweb=tab] {padding-left: .5rem !important; padding-right: .5rem !important;}</style>",
+                unsafe_allow_html=True)
+    with st.container(border=True, key="comm_auth"):
+        tin, tup = st.tabs([T("Log in", "تسجيل الدخول"), T("Sign up", "حساب جديد")])
+        with tin:
+            with st.form("comm_login"):
+                email = st.text_input(T("Email", "البريد الإلكتروني"))
+                pw = st.text_input(T("Password", "كلمة المرور"), type="password")
+                go = st.form_submit_button(T("Log in", "دخول"), **stretch(st.form_submit_button))
+            if st.button(T("Forgot password?", "نسيت كلمة المرور؟"), key="comm_forgot_btn"):
+                S.comm_forgot = True
+                st.rerun()
+            if go:
+                u, code = db.login(email, pw)
+                if u:
+                    _auth_login(u)
+                    st.rerun()
+                if code == "unverified":  # older account: confirm the email once
+                    new, status = db.begin_verification(email, pw)
+                    if new:
+                        _comm_start_verify(db, email, "", new)
+                    else:
+                        st.error(_auth_msg(status), icon="⚠️")
+                else:
+                    st.error(_auth_msg(code), icon="⚠️")
+        with tup:
+            st.caption(T("A code will be sent to your email to confirm it.", "سيصلك رمز على بريدك لتأكيده."))
+            if CDB.CRAFT_PREFIXES:
+                st.caption(T(f"Craftspeople can share their work in the Community (email starting with {_prefix_text('en')}).",
+                             f"يمكن للحرفيين مشاركة أعمالهم في المجتمع (بريد يبدأ بحرف {_prefix_text('ar')})."))
+            else:
+                st.caption(T("Craftspeople can share their work in the Community.", "يمكن للحرفيين مشاركة أعمالهم في المجتمع."))
+            with st.form("comm_signup"):
+                name = st.text_input(T("Your name", "اسمك"))
+                email = st.text_input(T("Email", "البريد الإلكتروني"))
+                pw = st.text_input(T("Password", "كلمة المرور"), type="password")
+                pw2 = st.text_input(T("Confirm password", "تأكيد كلمة المرور"), type="password")
+                craft = st.radio(T("I am…", "أنا…"), [False, True], horizontal=True,
+                                 format_func=lambda v: T("a craftsperson", "صانع حرفة") if v else T("exploring heritage", "أستكشف التراث"))
+                go = st.form_submit_button(T("Create account", "إنشاء الحساب"), **stretch(st.form_submit_button))
+            if go:
+                if pw != pw2:
+                    st.error(T("Passwords do not match.", "كلمتا المرور غير متطابقتين."), icon="⚠️")
+                else:
+                    new, status = db.start_signup(email, name, pw, CDB.ROLE_CRAFT if craft else CDB.ROLE_EXPLORER)
+                    if new:
+                        _comm_start_verify(db, email, name, new)
+                    else:
+                        st.error(_auth_msg(status), icon="⚠️")
+
+
+def _comm_share_form(db, user):
+    countries, cats = _comm_options()
     with st.form("comm_form", clear_on_submit=True):
         c1, c2 = st.columns(2)
         title = c1.text_input(T("Work or craft name *", "اسم العمل أو الحرفة *"))
         maker = c2.text_input(T("Maker name (optional)", "اسم الصانع (اختياري)"))
-        country = c1.selectbox(T("Country *", "الدولة *"), [cname(c) for c in COUNTRIES] + [T("Other", "أخرى")])
-        cat = c2.selectbox(T("Type", "النوع"), [T(a, b) for a, b in [("Textile & embroidery", "نسيج وتطريز"), ("Pottery & ceramics", "فخار وخزف"),
-                                                                       ("Wood & carving", "خشب ونقش"), ("Baskets & fibers", "سلال وألياف"),
-                                                                       ("Jewelry & beads", "مجوهرات وخرز"), ("Other", "أخرى")]])
+        country = c1.selectbox(T("Country *", "الدولة *"), countries)
+        cat = c2.selectbox(T("Type", "النوع"), cats)
         story = st.text_area(T("Story and how it was made *", "القصة وطريقة الصنع *"))
         img = st.file_uploader(T("Photo *", "صورة *"), type=["jpg", "jpeg", "png", "webp"])
         ok = st.checkbox(T("I have the right to share this photo and agree to show this information in the app.", "أؤكد أن لي الحق في مشاركة الصورة وأوافق على عرض المعلومات."))
         sent = st.form_submit_button(T("Share with the community", "شارك مع المجتمع"), **stretch(st.form_submit_button))
     if sent:
         if not (title.strip() and story.strip() and img) or not ok:
-            st.error(T("Fill the required fields, add a photo and confirm the permission.", "أكمل الحقول المطلوبة وأضف صورة وأكّد الإذن."))
+            st.error(_craft_msg("invalid"))
+        elif img.size > 8 * 1024 * 1024:
+            st.error(T("The photo is larger than 8 MB.", "الصورة أكبر من 8 ميجابايت."))
         else:
-            import uuid
-            fid = uuid.uuid4().hex[:10] + ".jpg"
-            Image.open(img).convert("RGB").save(COMM / fid, quality=90)
-            recs.insert(0, dict(title=title.strip(), maker=maker.strip(), country=country, cat=cat, story=story.strip(), image=fid,
-                                ts=pd.Timestamp.now().strftime("%Y-%m-%d")))
-            json.dump(recs, open(meta, "w", encoding="utf-8"), ensure_ascii=False)
+            cid, code = db.add_craft(user["id"], title, maker, country, cat, story, img)
+            if cid:
+                S.comm_flash = ("success", T("Your work was shared.", "تمت مشاركة عملك."))
+                st.rerun()
+            st.error(_craft_msg(code))
+
+
+def _comm_edit_form(db, user, m):
+    countries, cats = _comm_options()
+    pick = lambda opts, cur: (opts if cur in opts or not cur else [cur] + opts)
+    c_opts, t_opts = pick(countries, m["country"]), pick(cats, m["cat"])
+    sec(f":material/edit: {T('Edit your work', 'تعديل عملك')}")
+    p = COMM / os.path.basename(m["image"])
+    with st.form("comm_edit_form"):
+        if p.is_file():
+            try:
+                st.image(Image.open(p), width=200)
+            except Exception:
+                pass
+        c1, c2 = st.columns(2)
+        title = c1.text_input(T("Work or craft name *", "اسم العمل أو الحرفة *"), value=m["title"], key=f"ce_t_{m['id']}")
+        maker = c2.text_input(T("Maker name (optional)", "اسم الصانع (اختياري)"), value=m["maker"], key=f"ce_m_{m['id']}")
+        country = c1.selectbox(T("Country *", "الدولة *"), c_opts, index=c_opts.index(m["country"]) if m["country"] in c_opts else 0, key=f"ce_c_{m['id']}")
+        cat = c2.selectbox(T("Type", "النوع"), t_opts, index=t_opts.index(m["cat"]) if m["cat"] in t_opts else 0, key=f"ce_k_{m['id']}")
+        story = st.text_area(T("Story and how it was made *", "القصة وطريقة الصنع *"), value=m["story"], key=f"ce_s_{m['id']}")
+        img = st.file_uploader(T("Replace photo (optional)", "استبدال الصورة (اختياري)"), type=["jpg", "jpeg", "png", "webp"], key=f"ce_i_{m['id']}")
+        b1, b2 = st.columns(2)
+        save = b1.form_submit_button(T("Save changes", "حفظ التعديلات"), **stretch(st.form_submit_button))
+        cancel = b2.form_submit_button(T("Cancel", "إلغاء"), **stretch(st.form_submit_button))
+    if cancel:
+        S.pop("comm_edit", None)
+        st.rerun()
+    if save:
+        if img is not None and img.size > 8 * 1024 * 1024:
+            st.error(T("The photo is larger than 8 MB.", "الصورة أكبر من 8 ميجابايت."))
+            return
+        code = db.update_craft(user["id"], m["id"], title, maker, country, cat, story, img)
+        if code == "ok":
+            S.pop("comm_edit", None)
+            S.comm_flash = ("success", T("Your changes were saved.", "تم حفظ التعديلات."))
             st.rerun()
+        st.error(_craft_msg(code))
+
+
+def _comm_gallery(db, user):
     sec(f":material/gallery_thumbnail: {T('Community gallery', 'معرض المجتمع')}")
+    recs = db.list_crafts()
     if not recs:
         st.info(T("No submissions yet. Be the first!", "لا توجد مشاركات بعد. كن أول من يشارك!"))
     for r in range(0, len(recs), 4):
         for col, m in zip(st.columns(4), recs[r:r + 4]):
-            p = COMM / m["image"]
-            uri = pil_uri(Image.open(p), 360) if p.is_file() else BLANK
+            p = COMM / os.path.basename(m["image"])
+            try:
+                uri = thumb_uri(str(p), 360) if p.is_file() else BLANK
+            except Exception:  # one broken image must not break the whole gallery
+                uri = BLANK
             col.markdown(card(uri, _html.escape(m["country"]), _html.escape(m["title"][:40]), _html.escape(f'{m["cat"]} · {m["maker"] or "—"}')),
                          unsafe_allow_html=True)
-            col.caption(m["story"][:140])
+            col.caption(_md_safe(m["story"][:140]))
+            if m.get("owner_name"):
+                col.caption(f'{T("Shared by", "بواسطة")} {_md_safe(m["owner_name"])}')
+            if not (user and user["role"] == CDB.ROLE_CRAFT and m["owner_id"] == user["id"]):
+                continue  # everyone else: view only
+            b1, b2 = col.columns(2)
+            if S.get("comm_del") == m["id"]:
+                col.warning(T("Delete this work?", "حذف هذا العمل؟"))
+                if b1.button(T("Yes, delete", "نعم، احذف"), key=f"cdy_{m['id']}", **stretch(st.button)):
+                    code = db.delete_craft(user["id"], m["id"])
+                    S.pop("comm_del", None)
+                    S.comm_flash = ("success", T("The work was deleted.", "تم حذف العمل.")) if code == "ok" else ("error", _craft_msg(code))
+                    st.rerun()
+                if b2.button(T("Cancel", "إلغاء"), key=f"cdn_{m['id']}", **stretch(st.button)):
+                    S.pop("comm_del", None)
+                    st.rerun()
+            else:
+                if b1.button(T("Edit", "تعديل"), key=f"ced_{m['id']}", **stretch(st.button)):
+                    S.comm_edit = m["id"]
+                    S.pop("comm_del", None)
+                    st.rerun()
+                if b2.button(T("Delete", "حذف"), key=f"cdl_{m['id']}", **stretch(st.button)):
+                    S.comm_del = m["id"]
+                    st.rerun()
+
+
+def _comm_forms(db, user):
+    m = db.get_craft(S.get("comm_edit")) if S.get("comm_edit") else None
+    if m and m["owner_id"] == user["id"]:
+        _comm_edit_form(db, user, m)
+    else:
+        S.pop("comm_edit", None)
+        _comm_share_form(db, user)
+
+
+COMM_GALLERY_FOR_ALL = True  # True: everybody can look at the gallery. False: only craftspeople see the Community page content.
+
+
+def _comm_closed(user):
+    with st.container(border=True):
+        st.markdown(f":material/lock: **{T('Sharing is for craftspeople', 'المشاركة للحرفيين فقط')}**")
+        st.write(T("Here craftspeople add and manage their own work. If you make crafts, turn on “I'm a craftsperson” in the sidebar.",
+                   "هنا يضيف الحرفيون أعمالهم ويديرونها. إذا كنت صانع حرفة فعّل «أنا صانع حرفة» من الشريط الجانبي."))
+        if not CDB.can_be_craftsperson(user["email"]):
+            st.caption(T(f"Craftsperson accounts need an email starting with {_prefix_text('en')}.",
+                         f"حسابات الحرفيين تحتاج بريداً يبدأ بحرف {_prefix_text('ar')}."))
+
+
+def page_community():
+    S.pic = "comm"
+    hero(T("Community", "المجتمع"), T("Share a handmade piece or a heritage-inspired work with its story.", "شارك عملاً يدوياً أو مستوحى من التراث مع قصته."))
+    db = _guard("database", _db)
+    if db is None:
+        return
+    user = _auth_user()
+    if not user:  # the login gate normally prevents this
+        st.warning(T("Please log in first.", "سجّل الدخول أولاً."))
+        return
+    flash = S.pop("comm_flash", None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+    craft = user["role"] == CDB.ROLE_CRAFT
+    if craft:
+        _guard("form", _comm_forms, db, user)
+    else:
+        S.pop("comm_edit", None)
+        _comm_closed(user)
+    if craft or COMM_GALLERY_FOR_ALL:
+        _guard("gallery", _comm_gallery, db, user)
+
+
+def page_welcome():
+    """First page of the app: nothing else is reachable until somebody has signed in."""
+    S.pic = "home"
+    hero(T("Welcome to HeritageVision", "مرحباً بك في HeritageVision"),
+         T("Sign in to keep your own collection and search history. Craftspeople can also share their work.",
+           "سجّل الدخول لتحتفظ بمجموعتك وسجل بحثك الخاص. ويمكن للحرفيين مشاركة أعمالهم."))
+    db = _guard("database", _db)
+    if db is None:
+        return
+    flash = S.pop("comm_flash", None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+    _guard("account", _auth_box, db)
+
+
+def _on_role_change():
+    u = _auth_user()
+    if not u:
+        return
+    want = bool(S.get("acct_role"))
+    try:
+        code = _db().set_role(u["id"], CDB.ROLE_CRAFT if want else CDB.ROLE_EXPLORER)
+    except Exception:
+        code = "error"
+    if code == "ok":
+        S.acct_msg = ("success", T("Account type updated.", "تم تحديث نوع الحساب."))
+    else:
+        S.acct_role = u["role"] == CDB.ROLE_CRAFT  # put the switch back
+        S.acct_msg = ("error", _auth_msg(code))
+
+
+def _account_panel():
+    """Sidebar: who is signed in, the craftsperson switch, and log out."""
+    u = _auth_user()
+    if not u:
+        return
+    if "acct_role" not in S or u.get("core"):
+        S.acct_role = u["role"] == CDB.ROLE_CRAFT
+    with st.container(key="acct"):
+        st.markdown(f":material/account_circle: **{_md_safe(u['name'])}**")
+        st.caption(u["email"])
+        st.toggle(T("I'm a craftsperson", "أنا صانع حرفة"), key="acct_role", on_change=_on_role_change, disabled=bool(u.get("core")))
+        if u.get("core"):
+            st.caption(T("Core craftsperson account", "حساب صانع حرفة أساسي"))
+        msg = S.pop("acct_msg", None)
+        if msg:
+            getattr(st, msg[0])(msg[1])
+        if st.button(T("Log out", "تسجيل الخروج"), key="acct_logout", **stretch(st.button)):
+            _auth_clear()
+            st.rerun()
+
+
+def favs():
+    """This account's saved items (My Collection), loaded from the database."""
+    uid = S.get("auth_uid")
+    if "favs" not in S or S.get("favs_uid") != uid:
+        try:
+            S.favs = _db().list_favorites(uid) if uid else []
+        except Exception:
+            S.favs = []
+        S.favs_uid = uid
+    return S.favs
+
+
+def toggle_fav(rec):
+    uid = S.get("auth_uid")
+    if not uid:
+        return
+    try:
+        res = _db().toggle_favorite(uid, rec)
+    except Exception:
+        res = None
+    S.pop("favs", None)  # reload from the database on the next run
+    if res is None:
+        st.toast(T("Could not save this item. Please try again.", "تعذّر حفظ هذه القطعة. حاول مرة أخرى."), icon="⚠️")
+
+
+def add_history(q, srcs):
+    try:
+        uid = S.get("auth_uid")
+        if uid and _db().add_history(uid, q, srcs):
+            S.pop("history", None)
+    except Exception:
+        pass
+
+
+def history_list():
+    """This account's recent searches, loaded from the database."""
+    uid = S.get("auth_uid")
+    if "history" not in S or S.get("history_uid") != uid:
+        try:
+            S.history = _db().list_history(uid) if uid else []
+        except Exception:
+            S.history = []
+        S.history_uid = uid
+    return S.history
 
 
 def page_history():
     S.pic = "hist"
     hero(T("Search History", "سجل البحث"), T("Your recent searches. Run any of them again.", "عمليات البحث الأخيرة. شغّل أي واحدة مرة ثانية."))
-    h = S.get("history")
-    if h is None:
-        h = S.history = json.load(open(HIST, encoding="utf-8")) if HIST.exists() else []
+    h = history_list()
     if not h:
         st.info(T("No searches yet.", "لا توجد عمليات بحث بعد."))
     for i, e in enumerate(h[:30]):
@@ -1829,23 +2375,6 @@ SHORT = {"The Met": "The Met", "Art Institute of Chicago": "AIC", "Cleveland Mus
 
 # ============ المفضلة + شبكة النتايج ============
 FAV = C.INDEX_DIR / "favorites.json"
-
-
-def favs():
-    if "favs" not in S:
-        S.favs = json.load(open(FAV, encoding="utf-8")) if FAV.exists() else []
-    return S.favs
-
-
-def toggle_fav(rec):
-    f = favs()
-    i = next((k for k, x in enumerate(f) if x["img"] == rec["img"]), None)
-    if i is None:
-        f.insert(0, {k: v for k, v in rec.items() if k != "sim" and not k.startswith("_")})
-    else:
-        del f[i]
-    C.INDEX_DIR.mkdir(exist_ok=True)
-    json.dump(f, open(FAV, "w", encoding="utf-8"), ensure_ascii=False)
 
 
 def result_grid(recs, per_row=5, k="r"):
@@ -2615,6 +3144,12 @@ P_ART = st.Page(page_artisans, title=T("Artisans", "الحرفيون والور�
 P_BUY = st.Page(page_where_buy, title=T("Where to Buy", "أماكن الشراء"), icon=":material/storefront:")
 P_MAP = st.Page(page_map, title=T("Map", "خريطة التراث"), icon=":material/map:")
 P_COMM = st.Page(page_community, title=T("Community", "مشاركة مجتمعك"), icon=":material/diversity_3:")
+# ============ الدخول أولاً: لا شيء يظهر قبل تسجيل الدخول ============
+if not _auth_user():
+    lang_menu()
+    page_welcome()
+    st.stop()
+
 nav = st.navigation([
     P_HOME, P_GA, P_CTRY, P_SEARCH, P_ART, P_BUY, P_MAP, P_COMM,
     st.Page(page_crafts, title=T("World Crafts", "حرف العالم"), icon=":material/menu_book:"),
@@ -2626,4 +3161,6 @@ lang_menu()
 with st.sidebar:
     st.markdown(f'<div class="tag"><img class="earth" alt="" src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20100%20100%22%3E%3Cdefs%3E%3CradialGradient%20id%3D%22o%22%20cx%3D%2235%25%22%20cy%3D%2230%25%22%20r%3D%2275%25%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%236FD3FF%22/%3E%3Cstop%20offset%3D%22.6%22%20stop-color%3D%22%231E88E5%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230D47A1%22/%3E%3C/radialGradient%3E%3CradialGradient%20id%3D%22h%22%20cx%3D%2230%25%22%20cy%3D%2225%25%22%20r%3D%2240%25%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23fff%22%20stop-opacity%3D%22.55%22/%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23fff%22%20stop-opacity%3D%220%22/%3E%3C/radialGradient%3E%3CclipPath%20id%3D%22c%22%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%2250%22%20r%3D%2248%22/%3E%3C/clipPath%3E%3C/defs%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%2250%22%20r%3D%2248%22%20fill%3D%22url%28%23o%29%22/%3E%3Cg%20clip-path%3D%22url%28%23c%29%22%20fill%3D%22%2343B05C%22%20stroke%3D%22%232E8B47%22%20stroke-width%3D%221%22%3E%3Cpath%20d%3D%22M14%2030c6-8%2016-12%2024-9%205%202%203%208%208%2010%206%202%204%209-2%2011-5%202-4%208-10%209-7%201-9-6-14-8-6-2-10-7-6-13z%22/%3E%3Cpath%20d%3D%22M40%2052c6-2%2012%201%2013%207%201%207-4%2010-3%2017%201%206-5%2012-9%209-4-3-2-10-5-15-3-6-2-16%204-18z%22/%3E%3Cpath%20d%3D%22M58%2018c8-3%2020%200%2026%207%204%205-1%209%203%2014%203%204-3%208-8%206-5-2-7%203-12%201-5-2-3-8-8-10-6-3-7-15-1-18z%22/%3E%3Cpath%20d%3D%22M68%2056c6-2%2013%202%2014%208%201%205-4%207-8%206-5-1-11-9-6-14z%22/%3E%3Cpath%20d%3D%22M20%2082c10-3%2030-3%2045%201l-2%2015H22z%22/%3E%3C/g%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%2250%22%20r%3D%2248%22%20fill%3D%22url%28%23h%29%22/%3E%3Ccircle%20cx%3D%2250%22%20cy%3D%2250%22%20r%3D%2248%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-opacity%3D%22.6%22%20stroke-width%3D%221.5%22/%3E%3C/svg%3E"><br>{T("Together we preserve the heritage of the world", "معاً نحافظ على تراث العالم")}</div>',
                 unsafe_allow_html=True)
+with st.sidebar:
+    _guard("account", _account_panel)
 nav.run()
